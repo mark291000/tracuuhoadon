@@ -173,8 +173,23 @@ async function ocrCanvas(canvas,worker){
  let t2=(await worker.recognize(canvas)).data.text||'';
  return t1+'\n----- OCR anh goc -----\n'+t2}
 async function imageCanvas(file){let url=URL.createObjectURL(file);try{let img=new Image();await new Promise((resolve,reject)=>{img.onload=resolve;img.onerror=reject;img.src=url});return imageToCanvas(img)}finally{URL.revokeObjectURL(url)}}
-async function pdfText(file,workerGetter){const data=new Uint8Array(await file.arrayBuffer());const pdf=await pdfjsLib.getDocument({data}).promise;let parts=[];for(let p=1;p<=pdf.numPages;p++){setStatus(`Đang đọc ${file.name}: trang ${p}/${pdf.numPages}`);let page=await pdf.getPage(p);let content=await page.getTextContent();let groups=new Map();for(const item of content.items){const y=Math.round(item.transform[5]/3)*3;if(!groups.has(y))groups.set(y,[]);groups.get(y).push(item)}let text=[...groups.entries()].sort((a,b)=>b[0]-a[0]).map(([_,arr])=>arr.sort((a,b)=>a.transform[4]-b.transform[4]).map(i=>i.str).join(' ')).join('\n');if(text.replace(/\s/g,'').length<60){let viewport=page.getViewport({scale:2});let max=2400;let factor=Math.min(1,max/Math.max(viewport.width,viewport.height));viewport=page.getViewport({scale:2*factor});let canvas=document.createElement('canvas');canvas.width=Math.ceil(viewport.width);canvas.height=Math.ceil(viewport.height);await page.render({canvasContext:canvas.getContext('2d'),viewport}).promise;let worker=await workerGetter();text+='\n'+await ocrCanvas(canvas,worker);canvas.width=canvas.height=0}parts.push(text)}return parts.join('\n')}
+async function pdfText(file,workerGetter){const data=new Uint8Array(await file.arrayBuffer());const pdf=await pdfjsLib.getDocument({data}).promise;let parts=[];for(let p=1;p<=pdf.numPages;p++){setStatus(`Đang đọc ${file.name}: trang ${p}/${pdf.numPages}`);let page=await pdf.getPage(p);let content=await page.getTextContent();let groups=new Map();for(const item of content.items){const y=Math.round(item.transform[5]/3)*3;if(!groups.has(y))groups.set(y,[]);groups.get(y).push(item)}let text=[...groups.entries()].sort((a,b)=>b[0]-a[0]).map(([_,arr])=>arr.sort((a,b)=>a.transform[4]-b.transform[4]).map(i=>i.str).join(' ')).join('\n');if(text.replace(/\s/g,'').length<60){let viewport=page.getViewport({scale:2});let max=2400;let factor=Math.min(1,max/Math.max(viewport.width,viewport.height));viewport=page.getViewport({scale:2*factor});let canvas=document.createElement('canvas');canvas.width=Math.ceil(viewport.width);canvas.height=Math.ceil(viewport.height);await page.render({canvasContext:canvas.getContext('2d'),viewport}).promise;let worker=await workerGetter();text+='\n'+await ocrCanvas(canvas,worker);canvas.width=canvas.height=0}parts.push(text)}return parts}
 
+ // Split on repeated invoice headings, preserving a separate row for each detected invoice.
+ function splitInvoices(text){
+  const arr=text.replace(/\r/g,'').split('\n');
+  const heading=/^(?:\s*)(?:hoa\s+don(?:\s+dien\s+tu)?(?:\s+gia\s+tri\s+gia\s+tang|\s+ban\s+hang)?|(?:vat|sales|tax)\s+invoice|invoice)(?:\s*[:#-].*)?$/i;
+  const starts=[];
+  arr.forEach((line,i)=>{if(heading.test(normalize(line).trim()) && (i===0||i-starts[starts.length-1]>4))starts.push(i)});
+  if(starts.length<2)return [{text,hasHeader:starts.length>0,uncertain:false}];
+  const out=[];
+  if(starts[0]>0)starts[0]=0;
+  for(let i=0;i<starts.length;i++){
+   const part=arr.slice(starts[i],starts[i+1]??arr.length).join('\n');
+   if(part.trim())out.push({text:part,hasHeader:true,uncertain:true});
+  }
+  return out;
+ }
 // ================= GRID =================
 const COLS=[
  {k:'file',t:'Tên file',w:220},
@@ -450,16 +465,45 @@ $('run').addEventListener('click',async()=>{
  busy=true;$('run').disabled=true;$('prog').hidden=false;$('prog').value=0;
  pdfjsLib.GlobalWorkerOptions.workerSrc='https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
  const todo=files.slice();files=[];updFiles();
- snap();const newRows=todo.map(f=>newRow({file:f.name,note:'Chờ xử lý...',manual:false}));rows.push(...newRows);render();
+ snap();
  let worker=null;const getWorker=async()=>{if(!worker){setStatus('Đang tải mô hình OCR (lần đầu có thể mất 1-2 phút)...');worker=await Tesseract.createWorker('vie+eng',1)}return worker};
- try{for(let i=0;i<todo.length;i++){const f=todo[i],row=newRows[i];row.note='Đang xử lý...';render();setStatus(`Đang xử lý ${i+1}/${todo.length}: ${f.name}`);
-  try{const txt=/\.pdf$/i.test(f.name)?await pdfText(f,getWorker):await ocrCanvas(await imageCanvas(f),await getWorker());
-   if(!txt.replace(/\s/g,''))throw new Error('Không đọc được nội dung');
-   const p=parse(txt);p.thue=fmtMoney(p.thue);p.tong=fmtMoney(p.tong);Object.assign(row,p);row.err='';}
-  catch(e){row.err=(e&&e.message)||'Không xác định'}
-  if(!row.manual)row.note=autoNote(row);$('prog').value=Math.round((i+1)/todo.length*100);render()}
-  const bad=newRows.filter(r=>!/^OK/.test(r.note)).length;
-  setStatus(`Hoàn tất ${todo.length} file. ${bad?bad+' file cần kiểm tra (xem cột Ghi chú).':'Tất cả OK.'}`)}
+ let added=0,review=0;
+ try{for(let i=0;i<todo.length;i++){
+  const f=todo[i];setStatus(`Đang xử lý ${i+1}/${todo.length}: ${f.name}`);
+  try{
+   const pages=/\.pdf$/i.test(f.name)?await pdfText(f,getWorker):[await ocrCanvas(await imageCanvas(f),await getWorker())];
+   const chunks=[];
+   for(let pi=0;pi<pages.length;pi++){
+    const text=pages[pi];if(!text.trim())continue;
+    const pieces=splitInvoices(text);
+    for(const piece of pieces){
+     const data=parse(piece.text);
+     const previous=chunks[chunks.length-1];
+     // A page without a new invoice header may be a continuation of the preceding invoice.
+     if(previous && pieces.length===1 && !piece.hasHeader && !data.so && !data.kyhieu){
+      previous.text+='\n'+piece.text;previous.end=pi+1;
+     }else chunks.push({text:piece.text,start:pi+1,end:pi+1,uncertain:piece.uncertain});
+    }
+   }
+   if(!chunks.length)throw new Error('Không đọc được nội dung');
+   const seen=new Set();
+   for(let j=0;j<chunks.length;j++){
+    const chunk=chunks[j],data=parse(chunk.text);
+    const key=[data.mst,data.kyhieu,data.so].join('|');
+    const duplicate=!!data.so&&!!data.kyhieu&&seen.has(key);
+    if(data.so&&data.kyhieu)seen.add(key);
+    const row=newRow({file:f.name,...data});
+    const warnings=[];
+    if(chunk.uncertain)warnings.push('Có thể có nhiều HĐ trên cùng trang, cần kiểm tra');
+    if(duplicate)warnings.push('Trùng số/ký hiệu HĐ trong file, kiểm tra bản sao hoặc trang tiếp');
+    const base=autoNote(row);
+    row.note=`Trang ${chunk.start}${chunk.end!==chunk.start?'-'+chunk.end:''} · HĐ ${j+1}/${chunks.length} · ${base}${warnings.length?' · '+warnings.join('; '):''}`;
+    rows.push(row);added++;if(base!=='OK'||warnings.length)review++;
+   }
+  }catch(e){rows.push(newRow({file:f.name,err:(e&&e.message)||'Không xác định'}));added++;review++}
+  $('prog').value=Math.round((i+1)/todo.length*100);render();
+ }
+ setStatus(`Hoàn tất ${todo.length} file, phát hiện ${added} hóa đơn/nhóm trang. ${review} dòng cần kiểm tra.`)}
  catch(e){setStatus('Lỗi: '+e.message)}
  finally{if(worker)try{await worker.terminate()}catch(e){}busy=false;updFiles();$('prog').hidden=true}
 });
